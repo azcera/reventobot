@@ -6,7 +6,8 @@ import {
 	TextDisplayBuilder,
 	channelLink,
 	escapeMarkdown,
-	hyperlink
+	hyperlink,
+	userMention
 } from 'discord.js'
 import { store as dashboard } from '../../dashboard/store'
 import { loadDiscordMembers } from '../../services/discordMembers'
@@ -115,8 +116,7 @@ async function getArchivesLists(guild: import('discord.js').Guild) {
 
 	const MAX_TOTAL_TEXT = 3800
 	const title = dashboard.text('archives.1')
-	// Keep long lists of Discord links readable across clients.
-	const maxBlockLength = Math.min(1800, MAX_TOTAL_TEXT - title.length)
+	const maxBlockLength = MAX_TOTAL_TEXT - title.length
 	const blocks = []
 
 	for (const key of Object.keys(groupings)) {
@@ -163,7 +163,7 @@ async function getArchivesLists(guild: import('discord.js').Guild) {
 			const heading = `### ${section.title}`
 			const lines = section.items.map(
 				(item, index) =>
-					`${index + 1}. ${hyperlink(archiveListLabel(item.member.displayName), `https://discord.com/users/${item.member.id}`)}` +
+					`${index + 1}. ${userMention(item.member.id)}` +
 					(item.archiveChannel && !item.isInvalidNick
 						? ` → ${hyperlink(archiveListLabel(item.archiveChannel.name), channelLink(item.archiveChannel.id, guild.id))}`
 						: '')
@@ -173,8 +173,11 @@ async function getArchivesLists(guild: import('discord.js').Guild) {
 				block += `\n${sectionText}`
 				continue
 			}
-			if (block !== roleHeading) blocks.push(block)
-			block = `${roleHeading}\n${heading}`
+			if (block.length + 1 + heading.length + 1 + lines[0].length > maxBlockLength) {
+				blocks.push(block)
+				block = roleHeading
+			}
+			block += `\n${heading}`
 			for (const line of lines) {
 				if (block.length + 1 + line.length > maxBlockLength) {
 					blocks.push(block)

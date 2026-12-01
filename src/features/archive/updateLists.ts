@@ -7,7 +7,7 @@ import {
 	type Message,
 	type TextChannel
 } from 'discord.js'
-import { store as dashboard } from '../../dashboard/store'
+import { catalog, store as dashboard } from '../../dashboard/store'
 import { isMembershipMessage } from '../../services/familyMembership'
 import { getError } from '../../utils/errors'
 import { getUnusedArchiveLists } from './archiveCleanupInteractions'
@@ -48,6 +48,26 @@ function messageSignature(message: Message) {
 	if (message.components.length !== 1 || message.components[0].type !== ComponentType.Container)
 		return undefined
 	return listSignature(message.components.map(component => component.toJSON()))
+}
+
+function isOldArchivePage(message: Message, titles: { archives: string[]; unanswered: string[]; empty: string[] }) {
+	const [container] = message.components
+	if (message.components.length !== 1 || container.type !== ComponentType.Container)
+		return false
+	const [title, separator, body] = container.toJSON().components
+	if (title?.type !== ComponentType.TextDisplay) return false
+	if (separator?.type === ComponentType.ActionRow) {
+		return /^# Неиспользуемые архивные ветки — \d+\n/.test(title.content) &&
+			separator.components.some(component => component.type === ComponentType.Button &&
+				'custom_id' in component && /^archive_cleanup_open_\d+$/.test(component.custom_id))
+	}
+	if (separator?.type !== ComponentType.Separator) return false
+	if (titles.archives.includes(title.content)) {
+		return !body || (body.type === ComponentType.TextDisplay && /^## <@&\d+>\n/.test(body.content))
+	}
+	return titles.unanswered.includes(title.content) &&
+		container.components.length === 3 && body?.type === ComponentType.TextDisplay &&
+		(titles.empty.includes(body.content) || /^\d+\. <#\d+>(?:\n\d+\. <#\d+>)*$/.test(body.content))
 }
 
 async function updateLists(guild: Guild) {
@@ -125,20 +145,10 @@ async function refreshLists(guild: Guild) {
 		ORDER BY message_id`,
 		[guild.id, adminChannel.id]
 	)
-	const pending = new Map(
-		containers.map(page => [`${page.type}:${page.part}`, page])
-	)
+	const registry = new Map(rows.map(row => [row.message_id, row]))
+	const existing = new Map<string, Message>()
 	const reconcile = !reconciledChannels.has(adminChannel)
-	const signatures = new Map<string, string[]>()
-	const remember = (signature: string, key: string) => {
-		const keys = signatures.get(signature) ?? []
-		if (!keys.includes(key)) keys.push(key)
-		signatures.set(signature, keys)
-	}
-	if (reconcile) {
-		for (const [key, page] of pending) remember(listSignature([page.container.toJSON()]), key)
-	}
-	const retained = new Set<string>()
+	const pageSignatures = containers.map(page => listSignature([page.container.toJSON()]))
 	const ownsMessage = (message: Message) =>
 		message.author.id === guild.client.user.id &&
 		!message.webhookId &&
@@ -155,6 +165,11 @@ async function refreshLists(guild: Guild) {
 			[message.id, message.createdTimestamp, type, part, guild.id, adminChannel.id]
 		)
 	}
+	const unregister = async (id: string) => {
+		await pool.query(
+			'DELETE FROM settings_archive_messages WHERE message_id = $1', [id]
+		)
+	}
 	for (const row of rows) {
 		const message = await adminChannel.messages
 			.fetch({ message: row.message_id, force: true, cache: false })
@@ -162,66 +177,59 @@ async function refreshLists(guild: Guild) {
 				if (Number(getError(error).code) === 10008) return null
 				throw error
 			})
-		if (!message && !row.channel_id) continue
-		const key = `${row.type}:${row.part}`
-		const page = pending.get(key)
-		const owned = message && ownsMessage(message)
-		// Legacy IDs only identify their original page. Leave ambiguous duplicates in place.
-		if (owned && !row.channel_id && !page) continue
-		if (owned && page) {
-			if (reconcile && row.channel_id) {
-				const signature = messageSignature(message)
-				if (signature) remember(signature, key)
-			}
-			await message.edit({
-				components: [page.container],
-				allowedMentions: { parse: [] }
-			})
-			await pool.query(
-				'UPDATE settings_archive_messages SET guild_id = $2, channel_id = $3 WHERE message_id = $1',
-				[message.id, guild.id, adminChannel.id]
-			)
-			pending.delete(key)
-			retained.add(message.id)
-			continue
-		}
-		if (owned) await message.delete()
-		await pool.query(
-			'DELETE FROM settings_archive_messages WHERE message_id = $1',
-			[row.message_id]
-		)
+		if (message && ownsMessage(message)) existing.set(message.id, message)
+		else if (message || row.channel_id) await unregister(row.message_id)
 	}
 
 	if (reconcile) {
 		// The previous publisher could leave pages in Discord without registry rows.
-		const legacyIds = new Set(rows.filter(row => !row.channel_id).map(row => row.message_id))
+		const signatures = new Set(pageSignatures)
+		for (const message of existing.values()) {
+			const signature = messageSignature(message)
+			if (signature) signatures.add(signature)
+		}
+		const texts = (key: string) => [dashboard.text(key), catalog[key].default].filter(
+			(value): value is string => typeof value === 'string'
+		)
+		const titles = {
+			archives: texts('archives.1'),
+			unanswered: texts('unanswered.1'),
+			empty: texts('unanswered.empty')
+		}
 		let before: string | undefined
 		for (;;) {
 			const messages = await adminChannel.messages.fetch({ limit: 100, before, cache: false })
 			for (const message of messages.values()) {
-				if (retained.has(message.id) || !ownsMessage(message)) continue
+				if (existing.has(message.id) || !ownsMessage(message)) continue
 				const signature = messageSignature(message)
-				const keys = signature && signatures.get(signature)
-				if (!keys) continue
-				const key = keys.find(key => pending.has(key))
-				const page = key && pending.get(key)
-				if (key && page) {
-					await register(message, page)
-					pending.delete(key)
-				} else {
-					await message.delete()
-					if (legacyIds.has(message.id)) await pool.query(
-						'DELETE FROM settings_archive_messages WHERE message_id = $1', [message.id]
-					)
-				}
+				if ((signature && signatures.has(signature)) || isOldArchivePage(message, titles))
+					existing.set(message.id, message)
 			}
 			if (messages.size < 100) break
 			before = messages.last()!.id
 		}
-		reconciledChannels.add(adminChannel)
 	}
 
-	for (const { type, part, container } of pending.values()) {
+	// Discord keeps edited messages in their original positions.
+	const ordered = [...existing.values()].sort((a, b) =>
+		a.createdTimestamp - b.createdTimestamp ||
+		a.id.length - b.id.length || a.id.localeCompare(b.id)
+	)
+	for (const [index, page] of containers.entries()) {
+		const { type, part, container } = page
+		const previous = ordered[index]
+		if (previous) {
+			const row = registry.get(previous.id)
+			if (row?.channel_id !== adminChannel.id || row.type !== type || row.part !== part)
+				await register(previous, page)
+			if (messageSignature(previous) !== pageSignatures[index]) {
+				await previous.edit({
+					components: [container],
+					allowedMentions: { parse: [] }
+				})
+			}
+			continue
+		}
 		const message = await adminChannel.send({
 			components: [container],
 			flags: MessageFlags.IsComponentsV2 | MessageFlags.SuppressNotifications,
@@ -234,6 +242,11 @@ async function refreshLists(guild: Guild) {
 			throw error
 		}
 	}
+	for (const message of ordered.slice(containers.length)) {
+		await message.delete()
+		if (registry.has(message.id)) await unregister(message.id)
+	}
+	reconciledChannels.add(adminChannel)
 }
 
 const scheduled = new WeakMap<Guild, ReturnType<typeof setTimeout>>()
