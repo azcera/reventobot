@@ -110,6 +110,29 @@ test('closure worker recovers stored collections after restart and rechecks move
 	assert.deepEqual(disableCaptureControls([{ type: 2, custom_id: 'unrelated' }]), [{ type: 2, custom_id: 'unrelated' }])
 })
 
+test('capture closure retries a temporary edit failure and stops after Discord reports a deleted message', async t => {
+	const row = { message_id: 'message', channel_id: 'channel', closure_pending: true, controls_closed: true }
+	const log = t.mock.method(console, 'error', () => {})
+	const edit = t.mock.fn(async () => { throw new Error('Discord unavailable') })
+	const client = { channels: { fetch: async () => ({ messages: {
+		fetch: async () => ({ components: [], edit })
+	} }) } } as unknown as Client
+	const pool = { query: async (sql: string) => {
+		if (sql.includes('SET closure_pending = FALSE')) row.closure_pending = false
+		return { rows: row.closure_pending ? [row] : [] }
+	} } as unknown as Pool
+	const service = createCaptureExpiry({ client, pool, store })
+
+	await service.tick()
+	assert.equal(row.closure_pending, true)
+	edit.mock.mockImplementation(async () => { throw Object.assign(new Error('Unknown Message'), { code: 10008 }) })
+	await service.tick()
+	assert.equal(row.closure_pending, false)
+	await service.tick()
+	assert.equal(edit.mock.callCount(), 2)
+	assert.equal(log.mock.callCount(), 1)
+})
+
 test('capture refresh retries temporary Discord errors and clears the refresh for a missing message', async t => {
 	const row = { message_id: 'message', channel_id: 'channel', discord_timestamp: timestamp(Date.now()), controls_closed: false, message_refresh_pending: true, message_revision: '1' }
 	databaseRow = row

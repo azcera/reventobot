@@ -47,6 +47,9 @@ import path = require('node:path')
 
 const problem = (status: number, message: string) =>
 	Object.assign(new Error(message), { status })
+class FamilyReadError extends Error {
+	readonly status = 502
+}
 const describe = (row: Partial<T.PreviewRow>) =>
 	JSON.stringify([
 		row.status,
@@ -264,15 +267,16 @@ function createMajesticSync({
 		)
 	}
 	async function family(guildId: string) {
-		if (readFamily) return diagnose('majestic.members', guildId, readFamily)
 		try {
-			return await diagnose('majestic.members', guildId, () =>
-				fetchMembers(readConfig(env))
+			return await diagnose(
+				'majestic.members',
+				guildId,
+				readFamily ?? (() => fetchMembers(readConfig(env)))
 			)
-		} catch {
-			throw problem(
-				502,
-				'Не удалось получить полный состав Majestic. Проверьте сессию в окружении сервера и доступность сайта.'
+		} catch (cause) {
+			throw new FamilyReadError(
+				'Не удалось получить полный состав Majestic. Проверьте сессию в окружении сервера и доступность сайта.',
+				{ cause }
 			)
 		}
 	}
@@ -404,7 +408,7 @@ function createMajesticSync({
 						: 'completed'
 			} catch (caught) {
 				const error = getError(caught)
-				logFailure(kind, guild.id, error)
+				if (!(error instanceof FamilyReadError)) logFailure(kind, guild.id, error)
 				item.state.run!.status = 'failed'
 				item.state.run!.error = error.status
 					? safeText(error.message)

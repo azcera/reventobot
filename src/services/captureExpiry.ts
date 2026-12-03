@@ -1,7 +1,8 @@
-import { ComponentType } from 'discord.js'
+import { ComponentType, RESTJSONErrorCodes } from 'discord.js'
 import { captureExpired } from '../features/capture/captureExpiry'
 import { enqueueCaptureEdit } from '../features/capture/captureMessageQueue'
 import type { ServiceOptions } from '../types'
+import { getError } from '../utils/errors'
 
 // Keep message contents and participant lists intact when closing controls.
 export function disableCaptureControls(components: any[]): any[] {
@@ -67,20 +68,23 @@ export function createCaptureExpiry({ client, pool, store }: ServiceOptions) {
 								const channel = await client.channels
 									.fetch(channelId)
 									.catch(error => {
-										if (Number(error.code) === 10003) return null
+										if (Number(getError(error).code) === RESTJSONErrorCodes.UnknownChannel)
+											return null
 										throw error
 									})
 								if (!channel || !('messages' in channel)) continue
-								const message = await channel.messages
-									.fetch(row.message_id)
-									.catch(error => {
-										if (Number(error.code) === 10008) return null
-										throw error
+								try {
+									const message = await channel.messages.fetch(row.message_id)
+									if (!message) continue
+									await message.edit({
+										components: disableCaptureControls(message.components)
 									})
-								if (!message) continue
-								await message.edit({
-									components: disableCaptureControls(message.components)
-								})
+								} catch (error) {
+									// A cached message may already be gone when Discord receives the edit.
+									if (Number(getError(error).code) === RESTJSONErrorCodes.UnknownMessage)
+										continue
+									throw error
+								}
 								foundChannel = channelId
 								break
 							}

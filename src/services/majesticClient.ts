@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import type * as T from '../types'
 function readConfig(env: T.Env) {
 	const sessionId = env.MAJESTIC_SESSION_ID?.trim()
@@ -27,7 +28,7 @@ async function requestFamily(
 	const url = `https://api.majestic-files.net/id/${config.server}/${config.characterId}/family/${endpoint}`
 	let response
 	try {
-		response = await fetchImpl(url, {
+		const request = () => fetchImpl(url, {
 			method: 'GET',
 			redirect: 'error',
 			signal: AbortSignal.timeout(20000),
@@ -40,6 +41,12 @@ async function requestFamily(
 				'x-session': config.sessionId
 			}
 		})
+		response = await request()
+		if (endpoint === 'members' && [500, 502, 503, 504].includes(response.status)) {
+			await response.body?.cancel().catch(() => {})
+			await delay(500)
+			response = await request()
+		}
 	} catch {
 		throw new Error(
 			'Не удалось выполнить запрос: проверьте сеть и доступность Majestic (таймаут 20 секунд).'
